@@ -1,19 +1,62 @@
 use std::collections::HashMap;
 
-use axum_leptos_zero2prod::FormData;
+use axum_leptos_zero2prod::{
+    application::boundary::serve, configuration::control::get_settings,
+    configuration::entity::Settings, subscriptions::boundary::FormData,
+};
 use reqwest::{Client, StatusCode};
+use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection, PgPool};
 use tokio::net::TcpListener;
+use uuid::Uuid;
 
-async fn spawn_app() -> String {
+#[derive(Debug)]
+pub struct TestApp {
+    pub address: String,
+    db_pool: PgPool,
+}
+
+async fn spawn_app() -> TestApp {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = &listener.local_addr().unwrap().port();
-    let server = axum_leptos_zero2prod::run(listener);
-    tokio::spawn(server);
-    format!("http://127.0.0.1:{}", port)
+    let port = listener.local_addr().unwrap().port();
+    let address = format!("http://127.0.0.1:{}", port);
+    let mut configuration = get_settings().expect("Failed to read configuration");
+    configuration.database.database_name = Uuid::new_v4().to_string();
+    let pool = configure_database(&configuration).await;
+    let server = serve(listener, pool.clone());
+    tokio::spawn(async move { server.await.expect("Failed to spawn server") });
+
+    TestApp {
+        address,
+        db_pool: pool,
+    }
+}
+
+pub async fn configure_database(config: &Settings) -> PgPool {
+    let mut connection = PgConnection::connect(&config.database.conncetion_setting_without_db())
+        .await
+        .expect("Failed to connect to Postgres");
+    connection
+        .execute(AssertSqlSafe(format!(
+            r#"CREATE DATABASE "{}";"#,
+            config.database.database_name
+        )))
+        .await
+        .expect("Failed to create database.");
+
+    let connection_pool = PgPool::connect(&config.database.conncetion_setting())
+        .await
+        .expect("Failed to connect to Postgres.");
+
+    sqlx::migrate!("./migrations")
+        .run(&connection_pool)
+        .await
+        .expect("Failed to migrate the database");
+
+    connection_pool
 }
 
 #[tokio::test]
-async fn subscribe_return_200_for_a_valid_data() {
+async fn subscribe_return_201_for_a_valid_data() {
     let app = spawn_app().await;
     let client = Client::new();
     let form = FormData {
@@ -22,14 +65,20 @@ async fn subscribe_return_200_for_a_valid_data() {
     };
 
     let response = client
-        .post(format!("{}/subscriptions", app))
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .form(&form)
+        .post(format!("{}/subscriptions", app.address))
+        .json(&form)
         .send()
         .await
         .expect("Failed to send request");
 
-    assert_eq!(StatusCode::CREATED, response.status())
+    assert_eq!(StatusCode::CREATED, response.status());
+
+    let saved = sqlx::query!("SELECT email, name FROM subscriptions")
+        .fetch_one(&app.db_pool)
+        .await
+        .expect("Failed to fetch saved subscription.");
+    assert_eq!(saved.name, form.name);
+    assert_eq!(saved.email, form.email);
 }
 
 #[tokio::test]
@@ -56,9 +105,8 @@ async fn subscribe_return_400_when_data_is_missing() {
 
     for (error_message, invalid_form) in invalid_forms {
         let response = client
-            .post(format!("{}/subscriptions", app))
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .form(&invalid_form)
+            .post(format!("{}/subscriptions", app.address))
+            .json(&invalid_form)
             .send()
             .await
             .expect("Failed to send request");
@@ -75,10 +123,9 @@ async fn subscribe_return_400_when_data_is_missing() {
 #[tokio::test]
 async fn health_check_works() {
     let address = spawn_app().await;
-    dbg!(address.clone());
     let client = Client::new();
     let response = client
-        .get(format!("{}/health", address))
+        .get(format!("{}/health/http", address.address))
         .send()
         .await
         .expect("Failed to bind");
